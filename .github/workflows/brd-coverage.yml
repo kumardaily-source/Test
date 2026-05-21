@@ -1,0 +1,102 @@
+name: BRD Requirements Coverage
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: BlueprintIQ coverage run id
+        required: true
+      biq_host:
+        description: BlueprintIQ host URL
+        required: true
+
+permissions:
+  contents: read
+  models: read
+  pull-requests: write
+
+jobs:
+  trace:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Fetch requirements from BlueprintIQ
+        id: fetch
+        run: |
+          set -euo pipefail
+          curl -sf \
+            -H "Authorization: Bearer ${{ secrets.BIQ_TOKEN }}" \
+            -H "Accept: application/json" \
+            "${{ inputs.biq_host }}/api/coverage/runs/${{ inputs.run_id }}/requirements.json" \
+            -o requirements.json
+          echo "fetched=$(jq '.requirements | length' requirements.json)" >> "$GITHUB_OUTPUT"
+
+      - name: Build repository symbol index
+        id: index
+        run: |
+          set -euo pipefail
+          # Lightweight index: file paths + first 2 non-empty lines as a "summary".
+          # Keeps the prompt small. The model can request full file contents from
+          # GitHub via tool calls in the next step if needed.
+          {
+            echo "{"
+            echo '  "files": ['
+            first=1
+            find . \
+              -type d \( -name node_modules -o -name bin -o -name obj -o -name dist -o -name .git -o -name .next -o -name target \) -prune -o \
+              -type f \( -name "*.cs" -o -name "*.ts" -o -name "*.tsx" -o -name "*.js" -o -name "*.jsx" -o -name "*.py" -o -name "*.go" -o -name "*.java" -o -name "*.rb" -o -name "*.feature" \) -print \
+              | head -800 \
+              | while read -r f; do
+                  rel="${f#./}"
+                  summary=$(grep -m 2 -E '^[[:space:]]*[^[:space:]]' "$f" 2>/dev/null | head -2 | tr '\n' ' ' | cut -c1-160 | sed 's/"/\\"/g')
+                  if [ -z "$first" ]; then echo ","; fi
+                  printf '    {"path": "%s", "summary": "%s"}' "$rel" "$summary"
+                  first=
+                done
+            echo ""
+            echo "  ]"
+            echo "}"
+          } > index.json
+          echo "files=$(jq '.files | length' index.json)" >> "$GITHUB_OUTPUT"
+
+      - name: Compose model prompt
+        run: |
+          jq -n \
+            --slurpfile reqs requirements.json \
+            --slurpfile idx index.json \
+            '{requirements: $reqs[0].requirements, index: $idx[0].files}' > prompt-payload.json
+
+      - name: Ask GitHub Models for traceability verdicts
+        id: trace
+        uses: actions/ai-inference@v1
+        with:
+          model: openai/gpt-4o
+          system-prompt-file: .github/brd/system-prompt.md
+          prompt-file: prompt-payload.json
+          max-tokens: 8000
+
+      - name: Assemble result payload
+        run: |
+          set -euo pipefail
+          # The model returns a JSON object with a "results" array. We wrap it
+          # with the commit SHA + run id so BlueprintIQ can correlate.
+          jq -n \
+            --arg sha "${{ github.sha }}" \
+            --arg runId "${{ github.run_id }}" \
+            --slurpfile model "${{ steps.trace.outputs.response-file }}" \
+            '{
+               commitSha: $sha,
+               workflowRunId: ($runId | tonumber),
+               results: ($model[0].results // [])
+             }' > result.json
+
+      - name: POST result back to BlueprintIQ
+        run: |
+          set -euo pipefail
+          curl -sf -X POST \
+            -H "Authorization: Bearer ${{ secrets.BIQ_TOKEN }}" \
+            -H "Content-Type: application/json" \
+            --data-binary @result.json \
+            "${{ inputs.biq_host }}/api/coverage/runs/${{ inputs.run_id }}/result"
